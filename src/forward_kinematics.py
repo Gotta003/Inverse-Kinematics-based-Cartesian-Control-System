@@ -29,6 +29,7 @@ def vec_to_matrix(V):
 
 
 def matrix_exp(omega, v, theta):
+    """Exponential matrix computation"""
     w_mat = vec_to_matrix(omega)
     # rodrigues formula
     R = np.eye(3) + np.sin(theta) * w_mat + (1 - np.cos(theta)) * (w_mat @ w_mat)
@@ -47,6 +48,7 @@ def matrix_exp(omega, v, theta):
 
 
 def SO_101_fk(q_list):
+    """Forward Kinematics Algorithm"""
     if len(np.asarray(q_list).flatten()) != N_JOINTS:
         raise ValueError("Shape of the position array is wrong")
     T = np.eye(4)
@@ -57,6 +59,7 @@ def SO_101_fk(q_list):
 
 
 def model_link_lengths():
+    """Link length extraction"""
     p = POSITIONS
     xz = [0, 2]
     return {

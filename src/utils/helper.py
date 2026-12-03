@@ -67,6 +67,7 @@ def adjoint(T):
 
 
 def damped_pseudo_inverse(J, eps=0.0, lam_max=0.0, rank=None, condition=1e-10):
+    """DLS computation"""
     U, s, Vt = np.linalg.svd(J, full_matrices=False)
     r = min(J.shape) if rank is None else rank
     sigma = float(s[r - 1]) if r >= 1 else 0.0
