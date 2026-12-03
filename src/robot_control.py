@@ -271,6 +271,86 @@ def move_to(executor, target_position, pitch=None, cartesian=True, limits=None, 
         out["reached"]=reached(SO_101_fk(meas[-1])[:3, 3], p, tol)
     return out
 
+def save_run(name, motion_plan, meas, ev):
+    """CSV of an executed motion"""
+    tcp, track, to_path, _=ev
+    plan=motion_plan.plan
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    path=DATA_DIR/f"trajectory_{name}.csv"
+    with open(path, "w", newline="") as f:
+        w=csv.writer(f)
+        w.writerow(["t", "segment"]+[f"des_{a}" for a in "xyz"]+[f"tcp_{a}" for a in "xyz"]+["track_err_mm", "path_err_mm"]+[f"cmd_{j}" for j in JOINT_NAMES]+[f"meas_{j}" for j in JOINT_NAMES])
+        for k in range(len(meas)):
+            w.writerow([f"{plan.t[k]:.3f}", int(plan.seg[k])]+list(plan.p_des[k])+list(tcp[k])+[track[k]*1000, to_path[k]*1000]+list(plan.q[k])+list(meas[k]))
+    return path
+
+def append_summary(row, file="trajectory_runs.csv"):
+    """Append a metrics() row"""
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    path=DATA_DIR/file
+    new=not path.exists()
+    with open(path, "a", newline="") as f:
+        w=csv.DictWriter(f, fieldnames=list(row.keys()))
+        if new:
+            w.writeheader()
+        w.writerow(row)
+    return path
+
+def plot_run(name, motion_plan, meas, ev, where="MuJoCo"):
+    """2x2 figure of an exec motion, drawing plane, tracking and path error, TCP speed (quintic vs measured)"""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    tcp, track, to_path, rows=ev
+    plan=motion_plan.plan
+    traj=motion_plan.path.traj
+    n=len(meas)
+    t=plan.t[:n]
+    on=plan.seg[:n]>=0
+    vertical=motion_plan.spec.plane=="vertical" and motion_plan.spec.kind!="waypoints"
+    ix, iy=(1,2) if vertical else (1,0)
+    fig, ax=plt.subplots(2, 2, figsize=(11,8))
+    a=ax[0,0]
+    for sg in traj.segments:
+        pts=np.array([sg.piece.at(l)[0] for l in np.linspace(0, sg.piece.length, 60)])
+        a.plot(pts[:, ix]*1000, pts[:, iy]*1000, color="0.65", lw=3 if sg.pen else 1, ls="-" if sg.pen else "--")
+    a.plot(tcp[on, ix]*1000, tcp[on, iy]*1000, color="C0", lw=1.1)
+    for label, p, err, ok in rows:
+        if label not in ("pen_up", "travel", "pen_down"):
+            a.plot(p[ix]*1000, p[iy]*1000, "o", color="C2" if ok else "C3", ms=5)
+    a.invert_xaxis()
+    a.set_aspect("equal")
+    a.margins(0.1)
+    a.set(xlabel="y [mm]  (left +)", ylabel="z [mm]  (up +)" if vertical else "x [mm]  (forward +)", title=("front view" if vertical else "top view")+" - grey: path, blue: measured TCP, green: reached")
+    a=ax[0, 1]
+    a.plot(t, track*1000, label="tracking |TCP-desired(t)|")
+    a.plot(t, to_path*1000, label="path |TCP-closest path point|")
+    a.set(xlabel="t [s]", ylabel="[mm]", title="position error")
+    a.legend(fontsize=8)
+    a=ax[1, 0]
+    v_des=np.full(n, np.nan)
+    for k in np.where(on)[0]:
+        v_des[k]=np.linalg.norm(traj.sample(min(t[k]-motion_plan.t_path0, traj.duration))[1])
+    v_meas=np.r_[np.nan, np.linalg.norm(np.diff(tcp, axis=0), axis=1)/DT]
+    a.plot(t, v_des*1000, label="desired (quintic)", lw=2)
+    a.plot(t, np.where(on, v_meas, np.nan)*1000, label=where, lw=1)
+    a.set(xlabel="t [s]", ylabel="TCP speed [mm/s]", title="TCP speed along the path")
+    a.legend(fontsize=8)
+    a=ax[1, 1]
+    v=np.diff(plan.q[:n], axis=0)/DT
+    for j in range(5):
+        a.plot(t[1:], v[:,j], label=JOINT_NAMES[j], lw=1)
+    a.axvspan(t[0], motion_plan.t_path0, color="0.92", zorder=0)
+    a.set(xlabel="t [s]", ylabel="[rad/s]", title="commanded joint speeds (grey: transition)")
+    a.legend(fontsize=7)
+    fig.suptitle(f"{motion_plan.spec.describe()} - {where}")
+    fig.tight_layout()
+    FIG_DIR.mkdir(parents=True, exist_ok=True)
+    out=FIG_DIR/f"trajectory_{name}.png"
+    fig.savefig(out, dpi=130)
+    plt.close(fig)
+    return out
+
 class SimExecutor:
     """Streams JointPlans at LOOP_HZ to MuJoCo position actuators"""
     def __init__(self, q_start=HOME, gripper=0.0, viewer=False, realtime=True):
