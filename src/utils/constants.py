@@ -116,3 +116,17 @@ IK_UNREACHABLE={
     "pitch_up_far": ([330.0, 0.0, 120.0], -60.0),
     "inside_base": ([60.0, 0.0, 40.0], 90.0),
 }
+
+# ------------------------------------
+# TRAJECTORY GENERATION
+# ------------------------------------
+HOME_POSE_DEG=(0.0, 0.0, -90.0, 0.0, 0.0)
+REST_POSE_DEG=(-0.3, -102.5, 95.9, 75.0, -5.2)
+TRAJ_IK_ERR_MAX=1e-3
+TRAJ_JOINT_V_MAX=1.0
+Z_SAFE=0.02
+REACH_TOL=0.005
+TRAJ_V_MAX=0.04 
+TRAJ_A_MAX=0.20 
+TRAJ_DWELL=0.4
+SHAPE_SIZE=0.08

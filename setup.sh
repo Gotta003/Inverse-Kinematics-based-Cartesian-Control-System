@@ -99,14 +99,3 @@ mkdir -p hardware
 mkdir -p tests
 mkdir -p results/figures
 mkdir -p results/data
-
-# Placeholder files as specified in the rubric
-touch src/forward_kinematics.py
-touch src/jacobian.py
-touch src/inverse_kinematics.py
-touch src/trajectory.py
-touch src/robot_control.py
-touch simulation/mujoco_demo.py
-touch hardware/lerobot_demo.py
-touch tests/test_fk.py
-touch tests/test_ik.py
