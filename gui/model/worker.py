@@ -40,3 +40,24 @@ class Worker:
         """Ask running motion to stop"""
         self._stop=True
         
+    def poll_results(self):
+        """Finished jobs since the last call [(name, result, exception)]"""
+        out=[]
+        while True:
+            try:
+                out.append(self.results.get_nowait())
+            except queue.Empty:
+                break
+        if out:
+            self.busy=False
+        return out
+    
+    def poll_samples(self):
+        """Samples executed since the last call"""
+        out=[]
+        while True:
+            try:
+                out.append(self.samples.get_nowait())
+            except queue.Empty:
+                break
+        return out

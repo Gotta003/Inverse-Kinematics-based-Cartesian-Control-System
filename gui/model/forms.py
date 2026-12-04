@@ -54,7 +54,7 @@ class ShapeForm:
         k=self.kind
         return {
             "aspect": k in ("rectangle", "ellipse"),
-            "sides": k in ("polygon", "start"),
+            "sides": k in ("polygon", "star"),
             "turns": k in ("spiral", "helix"),
             "rise": k=="helix",
             "text": k=="text",

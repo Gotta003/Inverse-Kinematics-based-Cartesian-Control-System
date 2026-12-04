@@ -72,4 +72,13 @@ class Session:
         """True if the arm is at HOME"""
         return bool(np.abs(self.q()-HOME).max()<SAME_POSE)
     
-    
+    def close(self):
+        """Close the simulation and real arm"""
+        self.sim.close()
+        if self.real is not None:
+            self.real.close()
+            
+    def after_run(self, run):
+        """Update the state after an execution (RunResult)"""
+        self.pending=None
+        self.at_rest=run.back_at_start

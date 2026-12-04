@@ -43,6 +43,29 @@ class RunResult:
     hardware: bool=False
     error: str=None
     target: np.ndarray=None #commanded TCP
+    
+    @property
+    def stopped(self):
+        "True if motion did not reach last sample"
+        return self.measured is None or len(self.measured)<len(self.plan.q)
+    
+    @property
+    def back_at_start(self):
+        """True if motion ended at start pose"""
+        return self.plan is not None and int(self.plan.seg[-1])==TO_START and not self.stopped
+
+    def final_pose(self):
+        """Target is the commanded position of a go-to or the last Cartesian point when the motion ends on the path"""
+        if self.measured is None or not len(self.measured):
+            return None
+        p, pitch=tcp_pose(self.measured[-1])
+        target=None
+        if not self.stopped:
+            if self.target is not None:
+                target=self.target
+            elif int(self.plan.seg[-1])>=0:
+                target=self.plan.p_des[-1]
+        return p, pitch, None if target is None else float(np.linalg.norm(p-target))
 
 def execute(executor, result, on_sample=None, stop=None):
     """Run a PlanResult on an executor"""
@@ -97,3 +120,17 @@ def plan_shape(spec, q0, back_home, executor):
         mp=plan_motion(spec, q0, HOME if back_home else False)
         return mp.plan, mp
     return _checked(spec.describe(), make, executor)
+
+def save_results(run):
+    """Errors of an executed shape (robot_control.metrics) and the CSV, figure and summary"""
+    if run.motion is None or run.stopped:
+        return None, []
+    row, ev=metrics(run.motion, run.measured, run.contacts)
+    where="hw" if run.hardware else "sim"
+    name=f"{run.motion.spec.name}_{where}"
+    paths=[
+        save_run(name, run.motion, run.measured, ev),
+        plot_run(name, run.motion, run.measured, ev, "real arm" if run.hardware else "MuJoCo"),
+        append_summary({**row, 'where': where})
+    ]
+    return row, paths
