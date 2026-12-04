@@ -9,6 +9,7 @@ from .coords import tcp_pose, rel
 
 HOME=np.radians(HOME_POSE_DEG)
 REST=np.radians(REST_POSE_DEG)
+SAME_POSE=np.radians(2.0)
 
 class Session:
     """Executors, target, rest state, pending plan"""
@@ -56,3 +57,19 @@ class Session:
             "at_rest": self.at_rest
         }
         
+    def connect_real(self, port, robot):
+        """Connect to real arm and select it"""
+        self.real=self.real_factory(port, robot)
+        self.target="real"
+        self.at_rest=True
+        self.pending=None
+
+    def plan_is_current(self, plan):
+        """True if the plan starts where the arm is now"""
+        return bool(np.abs(self.q()-plan.q[0]).max()<=SAME_POSE)
+    
+    def at_home(self):
+        """True if the arm is at HOME"""
+        return bool(np.abs(self.q()-HOME).max()<SAME_POSE)
+    
+    

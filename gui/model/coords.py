@@ -27,3 +27,7 @@ def tcp_pose(q):
     """TCP position and tool pitch of q"""
     T=SO_101_fk(np.asarray(q, dtype=float))
     return T[:3,3], float(pitch_of(T[:3, :3]))
+
+def base(p_mm):
+    """Relative to pan foot -> base frame"""
+    return np.asarray(p_mm, dtype=float)/1000.0+PAN_FOOT

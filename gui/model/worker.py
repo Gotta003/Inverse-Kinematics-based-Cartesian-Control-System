@@ -12,3 +12,31 @@ class Worker:
         self.samples=queue.Queue()
         self.busy=False
         self._stop=False
+        
+    def submit(self, name, fn, *args, **kwargs):
+        """Start fn(*args, **kwargs) in background"""
+        if self.busy:
+            return False
+        self.busy=True
+        self._stop=False
+        def work():
+            """Run job and post outcome"""
+            try:
+                self.results.put((name, fn(*args, **kwargs), None))
+            except Exception as e:
+                self.results.put((name, None, e))
+        threading.Thread(target=work, daemon=True).start()
+        return True
+    
+    def on_sample(self, k, q):
+        """Callback for execs"""
+        self.samples.put((k, q))
+        
+    def stop_requested(self):
+        """Callback for execs"""
+        return self._stop
+    
+    def request_stop(self):
+        """Ask running motion to stop"""
+        self._stop=True
+        
