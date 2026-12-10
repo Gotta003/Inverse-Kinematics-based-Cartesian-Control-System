@@ -186,7 +186,7 @@ def _constrained_step(q, J_p, e_p, J_o, e_o, method, rank2, lim):
     return dq, sigma, lam
 
 
-def solve(q0, p_dest, mode, pitch, R_dest, method, lim, max_iterations, record):
+def solve(q0, p_dest, mode, pitch, R_dest, method, lim, max_iterations, record, pos_tol=IK_POS_TOL):
     """Single DLS run from seed q0. Returns q, success, status, pos_err, ori_err, iterations, history"""
     q = np.clip(np.asarray(q0, dtype=float), lim[:, 0], lim[:, 1])
     rank2 = TASK_RANK2[mode]
@@ -208,7 +208,7 @@ def solve(q0, p_dest, mode, pitch, R_dest, method, lim, max_iterations, record):
             best = (merit, q.copy(), pos_err, ori_err)
 
         # Stop rules
-        if pos_err < IK_POS_TOL and ori_err < IK_ROT_TOL:
+        if pos_err < pos_tol and ori_err < IK_ROT_TOL:
             return q, True, "converged", pos_err, ori_err, k, hist
         if k - best_k >= IK_STALL_ITERATIONS:
             status = "stalled"
@@ -255,6 +255,7 @@ def inverse_kinematics(
     max_iterations=IK_MAX_ITERATIONS,
     seed=RND_SEED,
     record=False,
+    pos_tol=IK_POS_TOL,
 ):
     if mode not in MODES or method not in METHODS:
         raise ValueError(f"Mode in {MODES} and method in {METHODS}")
@@ -268,7 +269,7 @@ def inverse_kinematics(
     best = None
     for i, s in enumerate(_seeds(q0, p_dest, lim, restarts, seed)):
         q, ok, status, pos, ori, it, hist = solve(
-            s, p_dest, mode, pitch, R_dest, method, lim, max_iterations, record
+            s, p_dest, mode, pitch, R_dest, method, lim, max_iterations, record, pos_tol=pos_tol
         )
         total_iterations += it
         cand = (ok, -(pos + IK_W_ROT * ori), q, status, pos, ori, i, hist)
