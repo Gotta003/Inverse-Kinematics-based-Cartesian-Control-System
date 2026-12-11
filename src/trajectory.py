@@ -598,8 +598,25 @@ class MotionPlan:
     problems: list = field(default_factory=list)
 
 
+def _piece_duration(piece, v_max, a_max, t_min, n_grid=257):
+    """Shortest rest-to-rest quintic duration T for one piece respecting v_max, a_max and v^2*kappa <= a_max/2."""
+    L = float(piece.length)
+    T = quintic_duration(L, v_max=v_max, a_max=a_max, t_min=t_min)
+    if L <= 0.0 or isinstance(piece, Line):
+        return T
+    tau = np.linspace(0.0, 1.0, n_grid)
+    s, ds, dds = quintic(tau)
+    kappas = np.array([np.linalg.norm(piece.at(L * float(si))[2]) for si in s])
+    # Centripetal constraint: (L/T * ds)^2 * kappa <= a_max / 2
+    t_cent = float(np.max(L * ds * np.sqrt(2.0 * kappas / float(a_max))))
+    # Total 3D acceleration constraint: sqrt(a_t^2 + a_c^2) <= a_max
+    a_num = np.hypot(L * dds, (L * ds) ** 2 * kappas)
+    t_acc = float(np.sqrt(np.max(a_num) / float(a_max)))
+    return float(max(T, t_cent, t_acc))
+
+
 class CartesianTrajectory:
-    """Pieces in sequence each with its own rest-to-rest quintic, then a dwell at the end point. TODO."""
+    """Sequence of 3D path pieces, each traversed with a rest-to-rest quintic followed by a corner dwell."""
 
     def __init__(
         self,
@@ -610,7 +627,89 @@ class CartesianTrajectory:
         t_min=None,
         time_scale=1.0,
     ):
-        raise NotImplementedError(_TODO)
+        if not pieces:
+            raise ValueError("CartesianTrajectory requires at least one piece")
+        if v_max <= 0.0 or a_max <= 0.0:
+            raise ValueError("v_max and a_max must be positive")
+        if dwell < 0.0:
+            raise ValueError("dwell must be non-negative")
+        if time_scale <= 0.0:
+            raise ValueError("time_scale must be positive")
+
+        self.v_max = float(v_max)
+        self.a_max = float(a_max)
+        self.dwell = float(dwell)
+        self.t_min = TRAJ_T_MIN if t_min is None else float(t_min)
+        self.time_scale = float(time_scale)
+        self._raw_pieces = list(pieces)
+
+        self.segments = []
+        t_cursor = 0.0
+        for i, item in enumerate(self._raw_pieces):
+            if isinstance(item, tuple):
+                piece = item[0]
+                label = str(item[1]) if len(item) > 1 else (piece.label or f"seg_{i + 1}")
+                pen = bool(item[2]) if len(item) > 2 else True
+            else:
+                piece = item
+                label = piece.label or f"seg_{i + 1}"
+                pen = True
+            T = self.time_scale * _piece_duration(piece, self.v_max, self.a_max, self.t_min)
+            self.segments.append(
+                Segment(piece=piece, label=label, t0=t_cursor, T=T, dwell=self.dwell, pen=pen)
+            )
+            t_cursor += T + self.dwell
+
+    @property
+    def duration(self):
+        """Total duration [s] including all dwells."""
+        last = self.segments[-1]
+        return float(last.t0 + last.T + last.dwell)
+
+    @property
+    def length(self):
+        """Total drawn arc length [m]."""
+        return float(sum(sg.piece.length for sg in self.segments if sg.pen))
+
+    def rescaled(self, factor):
+        """Return a new CartesianTrajectory with motion durations stretched by factor."""
+        return CartesianTrajectory(
+            self._raw_pieces,
+            v_max=self.v_max,
+            a_max=self.a_max,
+            dwell=self.dwell,
+            t_min=self.t_min,
+            time_scale=self.time_scale * float(factor),
+        )
+
+    def targets(self):
+        """List of (label, p_end, t_arrive, t_end) for every segment."""
+        return [
+            (sg.label, sg.piece.end, sg.t0 + sg.T, sg.t0 + sg.T + sg.dwell)
+            for sg in self.segments
+        ]
+
+    def sample(self, t):
+        """Evaluate (p, v, a, seg_idx) at time t [s] in [0, duration]."""
+        tc = float(np.clip(t, 0.0, self.duration))
+        for idx, sg in enumerate(self.segments):
+            if tc < sg.t0 + sg.T + sg.dwell or idx == len(self.segments) - 1:
+                dt_loc = tc - sg.t0
+                if dt_loc <= 0.0 or sg.T <= 0.0:
+                    return sg.piece.start, np.zeros(3), np.zeros(3), idx
+                if dt_loc >= sg.T:
+                    return sg.piece.end, np.zeros(3), np.zeros(3), idx
+                tau = dt_loc / sg.T
+                s, ds, dds = quintic(tau)
+                L = sg.piece.length
+                p, t_hat, k_vec = sg.piece.at(L * s)
+                dl = (L / sg.T) * ds
+                ddl = (L / (sg.T * sg.T)) * dds
+                v = t_hat * dl
+                a = t_hat * ddl + k_vec * (dl * dl)
+                return p, v, a, idx
+        last = self.segments[-1]
+        return last.piece.end, np.zeros(3), np.zeros(3), len(self.segments) - 1
 
 
 def transition_plan(q0, q1, dt=1.0 / LOOP_HZ, t_min=None):
