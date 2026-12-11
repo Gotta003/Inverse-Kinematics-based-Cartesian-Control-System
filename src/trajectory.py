@@ -265,7 +265,7 @@ def shape_path(
     aspect=0.6,
     sides=6,
     turns=2.0,
-    rise=0.06,
+    rise=0.04,
 ):
     """Return the list of PathPiece objects tracing a predefined geometric shape."""
     if kind not in SHAPES:
@@ -305,7 +305,10 @@ def shape_path(
             yh = 13.0 * np.cos(u) - 5.0 * np.cos(2.0 * u) - 2.0 * np.cos(3.0 * u) - np.cos(4.0 * u) + 2.5435
             return c + (s * xh) * ex + (s * yh) * ey
 
-        return [Curve(_heart, 0.0, 2.0 * np.pi).tag("heart")]
+        return [
+            Curve(_heart, 0.0, np.pi).tag("heart_1"),
+            Curve(_heart, np.pi, 2.0 * np.pi).tag("heart_2"),
+        ]
     u_max = 2.0 * np.pi * turns
     if kind == "spiral":
         r0 = 0.15 * h
@@ -352,7 +355,7 @@ class MotionSpec:
     aspect: float = 0.6
     sides: int = 6
     turns: float = 2.0
-    rise: float = 0.06
+    rise: float = 0.04
     text: str = "IRM"
     waypoints: object = None
     pen_lift: float = 0.0
