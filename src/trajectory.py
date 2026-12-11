@@ -9,6 +9,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 from dataclasses import dataclass, field
 import numpy as np
+from src.forward_kinematics import SO_101_fk
+from src.inverse_kinematics import inverse_kinematics, pitch_of
 from src.utils.constants import (
     LOOP_HZ,
     REACH_TOL,
@@ -29,6 +31,7 @@ from src.utils.constants import (
     TRAJ_T_MIN,
     TRAJ_V_MAX,
 )
+from src.utils.limits import inv_kin_limits
 
 SHAPES = (
     "square",
@@ -712,9 +715,262 @@ class CartesianTrajectory:
         return last.piece.end, np.zeros(3), np.zeros(3), len(self.segments) - 1
 
 
-def transition_plan(q0, q1, dt=1.0 / LOOP_HZ, t_min=None):
-    """joint_quintic q0->q1 as JointPlan (p_des NaN, seq TRANSITION, ik_err 0)"""
-    raise NotImplementedError(_TODO)
+def joint_quintic(
+    q0,
+    q1,
+    v_max=TRAJ_JOINT_V_MAX,
+    a_max=TRAJ_JOINT_A_MAX,
+    dt=1.0 / LOOP_HZ,
+    t_min=None,
+):
+    """Rest-to-rest quintic in joint space from q0 to q1 sampled every dt [s]. Returns (t, q)."""
+    q0 = np.asarray(q0, dtype=float).reshape(-1)
+    q1 = np.asarray(q1, dtype=float).reshape(-1)
+    if q0.shape != q1.shape:
+        raise ValueError("q0 and q1 must have the same shape")
+    t_floor = TRAJ_APPROACH_T_MIN if t_min is None else float(t_min)
+    dq_max = float(np.abs(q1 - q0).max())
+    T_raw = quintic_duration(dq_max, v_max=v_max, a_max=a_max, t_min=t_floor)
+    n_steps = max(1, int(np.ceil(T_raw / float(dt))))
+    T = n_steps * float(dt)
+    t = np.arange(n_steps + 1, dtype=float) * float(dt)
+    s, _, _ = quintic(t / T)
+    q = q0 + np.outer(s, q1 - q0)
+    return t, q
+
+
+def transition_plan(
+    q0,
+    q1,
+    dt=1.0 / LOOP_HZ,
+    t_min=None,
+    v_max=TRAJ_JOINT_V_MAX,
+    a_max=TRAJ_JOINT_A_MAX,
+):
+    """joint_quintic q0->q1 as JointPlan (p_des NaN, seg TRANSITION, ik_err 0)."""
+    t, q = joint_quintic(q0, q1, v_max=v_max, a_max=a_max, dt=dt, t_min=t_min)
+    return JointPlan(
+        t=t,
+        q=q,
+        p_des=np.full((len(t), 3), np.nan),
+        seg=np.full(len(t), TRANSITION, dtype=int),
+        ik_err=np.zeros(len(t)),
+    )
+
+
+def plan_joint_trajectory(
+    traj,
+    q_first=None,
+    pitch=None,
+    mode="pitch",
+    limits=None,
+    dt=1.0 / LOOP_HZ,
+    joint_v_max=TRAJ_JOINT_V_MAX,
+    ik_err_max=TRAJ_IK_ERR_MAX,
+    pos_tol=TRAJ_IK_TOL,
+    max_retimes=4,
+    max_retime_scale=8.0,
+    hold_roll=True,
+):
+    """Sample a CartesianTrajectory at dt, solve warm-started IK, and retime if joints exceed joint_v_max."""
+    lim = inv_kin_limits() if limits is None else np.asarray(limits, dtype=float).copy()
+    if mode == "pitch" and pitch is None:
+        if q_first is not None:
+            pitch = pitch_of(SO_101_fk(q_first)[:3, :3])
+        else:
+            pitch = float(np.radians(SHAPE_PITCH_DEG["horizontal"]))
+
+    lim_ik = lim.copy()
+    if hold_roll and mode == "pitch":
+        roll_val = 0.0 if q_first is None else float(np.clip(q_first[4], lim[4, 0], lim[4, 1]))
+        lim_ik[4] = [roll_val, roll_val]
+
+    scale = 1.0
+    traj_cur = traj
+    last_plan = None
+
+    for attempt in range(int(max_retimes) + 1):
+        n_steps = max(1, int(np.ceil(traj_cur.duration / float(dt))))
+        t = np.arange(n_steps + 1, dtype=float) * float(dt)
+        Q = np.zeros((len(t), 5), dtype=float)
+        P = np.zeros((len(t), 3), dtype=float)
+        seg = np.zeros(len(t), dtype=int)
+        ik_err = np.zeros(len(t), dtype=float)
+        ori_err_max = 0.0
+        problems = []
+
+        # First sample (allow restarts from q_first if q_first is not already on p0)
+        p0, _, _, seg0 = traj_cur.sample(0.0)
+        pitch0 = float(pitch(0.0)) if callable(pitch) else (None if pitch is None else float(pitch))
+        r0 = inverse_kinematics(
+            p0,
+            q0=q_first,
+            mode=mode,
+            pitch=pitch0,
+            limits=lim_ik,
+            pos_tol=pos_tol,
+        )
+        Q[0] = r0.q
+        P[0] = p0
+        seg[0] = seg0
+        ik_err[0] = r0.pos_err
+        ori_err_max = max(ori_err_max, r0.ori_err)
+
+        q_prev = r0.q
+        failed_k = 0 if (r0.pos_err > ik_err_max or (mode == "pitch" and r0.ori_err > 1e-2)) else -1
+        if failed_k == 0 and len(t) > 1:
+            Q[1:] = r0.q
+            P[1:] = p0
+            seg[1:] = seg0
+            ik_err[1:] = r0.pos_err
+        else:
+            for k in range(1, len(t)):
+                pk, _, _, segk = traj_cur.sample(t[k])
+                pitchk = (
+                    float(pitch(min(t[k], traj_cur.duration)))
+                    if callable(pitch)
+                    else (None if pitch is None else float(pitch))
+                )
+                rk = inverse_kinematics(
+                    pk,
+                    q0=q_prev,
+                    mode=mode,
+                    pitch=pitchk,
+                    limits=lim_ik,
+                    restarts=0,
+                    max_iterations=TRAJ_IK_ITERS,
+                    pos_tol=pos_tol,
+                )
+                Q[k] = rk.q
+                P[k] = pk
+                seg[k] = segk
+                ik_err[k] = rk.pos_err
+                ori_err_max = max(ori_err_max, rk.ori_err)
+                q_prev = rk.q
+                if rk.pos_err > ik_err_max or (mode == "pitch" and rk.ori_err > 1e-2):
+                    if k + 1 < len(t):
+                        Q[k + 1 :] = rk.q
+                        P[k + 1 :] = pk
+                        seg[k + 1 :] = segk
+                        ik_err[k + 1 :] = rk.pos_err
+                    break
+
+        max_pos = float(ik_err.max())
+        ik_ok = max_pos <= ik_err_max and (mode != "pitch" or ori_err_max <= 1e-2)
+        if not ik_ok:
+            if max_pos > ik_err_max:
+                problems.append(
+                    f"IK cannot follow the path: max TCP error {max_pos * 1000:.2f} mm (limit {ik_err_max * 1000:.1f} mm)"
+                )
+            if mode == "pitch" and ori_err_max > 1e-2:
+                problems.append(
+                    f"IK cannot hold tool pitch: max pitch error {np.degrees(ori_err_max):.2f} deg"
+                )
+            return JointPlan(
+                t=t,
+                q=Q,
+                p_des=P,
+                seg=seg,
+                ik_err=ik_err,
+                traj=traj_cur,
+                retime=scale,
+                ok=False,
+                problems=problems,
+                pitch=None if callable(pitch) else pitch,
+            )
+
+        v_peak = float(np.abs(np.diff(Q, axis=0)).max() / float(dt)) if len(Q) > 1 else 0.0
+        notes = [f"retimed x{scale:.2f}"] if scale > 1.0 + 1e-6 else []
+        last_plan = JointPlan(
+            t=t,
+            q=Q,
+            p_des=P,
+            seg=seg,
+            ik_err=ik_err,
+            traj=traj_cur,
+            retime=scale,
+            ok=v_peak <= joint_v_max,
+            problems=[],
+            pitch=None if callable(pitch) else pitch,
+            notes=notes,
+        )
+        if v_peak <= joint_v_max:
+            return last_plan
+
+        if attempt == int(max_retimes) or scale >= max_retime_scale - 1e-9:
+            last_plan.ok = False
+            last_plan.problems.append(
+                f"joint speed {v_peak:.2f} rad/s exceeds limit {joint_v_max:.2f} rad/s after {attempt} retimings (x{scale:.2f})"
+            )
+            return last_plan
+
+        step = min(max(1.1, 1.03 * v_peak / float(joint_v_max)), 2.5)
+        new_scale = min(scale * step, float(max_retime_scale))
+        factor = new_scale / scale
+        scale = new_scale
+        traj_cur = traj_cur.rescaled(factor)
+
+    return last_plan
+
+
+def _chain_plans(plans):
+    """Concatenate non-empty JointPlans dropping shared boundary samples and shifting timestamps."""
+    ts, qs, ps, segs, errs = [], [], [], [], []
+    t_offset = 0.0
+    for idx, pl in enumerate(plans):
+        if pl is None or len(pl.t) == 0:
+            continue
+        start = 0 if not ts else 1
+        if len(pl.t) <= start:
+            continue
+        if not ts:
+            ts.append(pl.t.copy())
+        else:
+            ts.append(t_offset + pl.t[start:])
+        qs.append(pl.q[start:])
+        ps.append(pl.p_des[start:])
+        segs.append(pl.seg[start:])
+        errs.append(pl.ik_err[start:])
+        t_offset = float(ts[-1][-1])
+    return JointPlan(
+        t=np.concatenate(ts),
+        q=np.vstack(qs),
+        p_des=np.vstack(ps),
+        seg=np.concatenate(segs),
+        ik_err=np.concatenate(errs),
+    )
+
+
+def full_plan(q_start, q_first, path_plan=None, q_end=None, dt=1.0 / LOOP_HZ):
+    """Chain approach (q_start->q_first), Cartesian path_plan, and optional return (q_last->q_end)."""
+    if isinstance(q_first, JointPlan):
+        # Also accept 3-argument call full_plan(q_start, path_plan, q_end)
+        q_end = path_plan
+        path_plan = q_first
+        q_first = path_plan.q[0]
+
+    q_start = np.asarray(q_start, dtype=float).reshape(5)
+    q_first = np.asarray(q_first, dtype=float).reshape(5)
+
+    parts = []
+    if float(np.abs(q_first - q_start).max()) > 1e-9:
+        parts.append(transition_plan(q_start, q_first, dt=dt))
+    if float(np.abs(path_plan.q[0] - q_first).max()) > 1e-9:
+        parts.append(transition_plan(q_first, path_plan.q[0], dt=dt))
+    parts.append(path_plan)
+    if q_end is not None:
+        q_end = np.asarray(q_end, dtype=float).reshape(5)
+        if float(np.abs(q_end - path_plan.q[-1]).max()) > 1e-9:
+            parts.append(transition_plan(path_plan.q[-1], q_end, dt=dt))
+
+    combined = _chain_plans(parts)
+    combined.traj = path_plan.traj
+    combined.retime = path_plan.retime
+    combined.ok = path_plan.ok
+    combined.problems = list(path_plan.problems)
+    combined.pitch = path_plan.pitch
+    combined.notes = list(path_plan.notes)
+    return combined
 
 
 def plan_motion(spec, q_from, q_back=None, limits=None, dt=1.0 / LOOP_HZ):
