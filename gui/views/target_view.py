@@ -7,7 +7,7 @@ from tkinter import ttk
 
 class TargetView(ttk.LabelFrame):
     """Target selection and connection"""
-    def __init__(self, master, on_target, on_connect, on_viewer, port="/dev/ttyACM0", robot="jarvis", viewer=False):
+    def __init__(self, master, on_target, on_connect, on_viewer, port="/dev/ttyACM0", robot="didier", viewer=False):
         super().__init__(master, text="target", padding=4)
         self.target=tk.StringVar(value="sim")
         self.port=tk.StringVar(value=port)

@@ -17,7 +17,7 @@ import numpy as np
 
 from src.forward_kinematics import SO_101_fk
 from src.inverse_kinematics import inverse_kinematics, pitch_of
-from src.utils.constants import LOOP_HZ, HOME_POSE_DEG, REST_POSE_DEG, TRAJ_IK_ERR_MAX, TRAJ_JOINT_V_MAX, Z_SAFE, JOINT_NAMES, REACH_TOL
+from src.utils.constants import LOOP_HZ, HOME_POSE_DEG, REST_POSE_DEG, TRAJ_IK_ERR_MAX, TRAJ_JOINT_V_MAX, Z_SAFE, JOINT_NAMES, REACH_TOL, TRAJ_FF_TAU, TRAJ_I_MAX_DEG, TRAJ_KI, TRAJ_DEADBAND_DEG, TRAJ_DB_KICK, TRAJ_DB_MIN_DEG
 from src.utils.limits import inv_kin_limits
 from src.utils.sim_checks import contacts, check_path
 from src.trajectory import TRANSITION, transition_plan, go_to_plan
@@ -271,7 +271,7 @@ def move_to(executor, target_position, pitch=None, cartesian=True, limits=None, 
         out["reached"]=reached(SO_101_fk(meas[-1])[:3, 3], p, tol)
     return out
 
-def save_run(name, motion_plan, meas, ev):
+def save_run(name, motion_plan, meas, ev, sent=None):
     """CSV of an executed motion"""
     tcp, track, to_path, _=ev
     plan=motion_plan.plan
@@ -279,9 +279,10 @@ def save_run(name, motion_plan, meas, ev):
     path=DATA_DIR/f"trajectory_{name}.csv"
     with open(path, "w", newline="") as f:
         w=csv.writer(f)
-        w.writerow(["t", "segment"]+[f"des_{a}" for a in "xyz"]+[f"tcp_{a}" for a in "xyz"]+["track_err_mm", "path_err_mm"]+[f"cmd_{j}" for j in JOINT_NAMES]+[f"meas_{j}" for j in JOINT_NAMES])
+        has_sent=sent is not None and len(sent)==len(meas)
+        w.writerow(["t", "segment"]+[f"des_{a}" for a in "xyz"]+[f"tcp_{a}" for a in "xyz"]+["track_err_mm", "path_err_mm"]+[f"cmd_{j}" for j in JOINT_NAMES]+[f"meas_{j}" for j in JOINT_NAMES]+([f"sent_{j}" for j in JOINT_NAMES] if has_sent else []))
         for k in range(len(meas)):
-            w.writerow([f"{plan.t[k]:.3f}", int(plan.seg[k])]+list(plan.p_des[k])+list(tcp[k])+[track[k]*1000, to_path[k]*1000]+list(plan.q[k])+list(meas[k]))
+            w.writerow([f"{plan.t[k]:.3f}", int(plan.seg[k])]+list(plan.p_des[k])+list(tcp[k])+[track[k]*1000, to_path[k]*1000]+list(plan.q[k])+list(meas[k])+(list(sent[k]) if has_sent else []))
     return path
 
 def append_summary(row, file="trajectory_runs.csv"):
@@ -366,6 +367,7 @@ class SimExecutor:
                 self.open_viewer()
             except Exception as e:
                 print(f"[WARN] MuJoCo viewer not available ({e})")
+                self.viewer=None
         self.reset(self.q_start)
         
     def open_viewer(self):
@@ -443,32 +445,80 @@ class SimExecutor:
             self.viewer.close()
             self.viewer=None
 
+class Compensator:
+    """Correction of the joint commands from the joints read back: q_cmd=q_plan+tau*qdot_plan+b,    b <- clip(b+ki*dt*(q_plan-q_meas), +-b_max)"""
+    def __init__(self, tau=TRAJ_FF_TAU, ki=TRAJ_KI, b_max=np.radians(TRAJ_I_MAX_DEG), limits=None, deadband=np.radians(TRAJ_DEADBAND_DEG), kick=TRAJ_DB_KICK, db_min=np.radians(TRAJ_DB_MIN_DEG)):
+        self.tau=float(tau)
+        self.ki=float(ki)
+        self.b_max=float(b_max)
+        self.lim=inv_kin_limits() if limits is None else np.asarray(limits, dtype=float)
+        self.b=np.zeros(5)
+        self.deadband=np.broadcast_to(np.asarray(deadband, dtype=float), (5,)).copy()
+        self.q_meas=None
+        self.kick=float(kick)
+        self.db_min=float(db_min)
+        
+    @property
+    def enabled(self):
+        """False if both terms switched off"""
+        return self.tau>0.0 or self.ki>0.0 or (self.kick>0.0 and self.deadband.any())
+    
+    def prepare(self, plan):
+        """Planned joint speeds and which samples are corrected"""
+        qd=np.gradient(plan.q, DT, axis=0) if len(plan.q)>1 else np.zeros_like(plan.q)
+        return qd, ~np.isin(plan.seg, START_PHASES)
+    
+    def command(self, q_plan, qd_plan, active):
+        """Joint command for one sample"""
+        if not active or not self.enabled:
+            return np.asarray(q_plan, dtype=float)
+        cmd=q_plan+self.tau*qd_plan+self.b
+        if self.kick>0.0 and self.q_meas is not None:
+            e=np.asarray(q_plan)-self.q_meas
+            cmd=cmd+np.where(np.abs(e)>self.db_min, self.kick*self.deadband*np.sign(e), 0.0)
+        return np.clip(cmd, self.lim[:,0], self.lim[:,1])
+    
+    def update(self, q_plan, q_meas, active):
+        """integrate the error read back"""
+        self.q_meas=np.asarray(q_meas, dtype=float).copy()
+        if not active:
+            self.b[:]=0.0
+            return
+        self.b=np.clip(self.b+self.ki*DT*(np.asarray(q_plan)-np.asarray(q_meas)), -self.b_max, self.b_max)
+
 class RealExecutor:
     """Same interface on SO-101 (src/arm.py)"""
-    def __init__(self, port, robot="jarvis", gripper=None, arm=None):
+    def __init__(self, port, robot="jarvis", gripper=None, arm=None, compensator=None):
         if arm is None:
             from src.arm import Arm
             arm=Arm.connect(robot, port)
         self.arm=arm
+        self.comp=Compensator(limits=inv_kin_limits(robot) if port else None) if compensator is None else compensator
         start=arm.read()
         self.start=start
         self.gripper=float(start.get("gripper", 0.0) if gripper is None else gripper)
         self.q_start=np.array([start[j] for j in JOINT_NAMES], dtype=float)
         self.q=self.q_start.copy()
+        self.sent=None
         
     def run(self, plan, on_sample=None, stop=None):
         """Execute a JointPlan on the arm"""
         meas=[]
+        sent=[]
+        qd, active=self.comp.prepare(plan)
         t0=time.perf_counter()
         try:
             for k, qk in enumerate(plan.q):
                 if stop is not None and stop():
                     self.arm.freeze()
                     break
-                self.arm.write({**dict(zip(JOINT_NAMES, qk)), "gripper": self.gripper})
+                cmd=self.comp.command(qk, qd[k], active[k])
+                self.arm.write({**dict(zip(JOINT_NAMES, cmd)), "gripper": self.gripper})
                 now=self.arm.read()
                 q=np.array([now[j] for j in JOINT_NAMES])
+                self.comp.update(qk, q, active[k])
                 meas.append(q)
+                sent.append(cmd)
                 self.q=q
                 if on_sample is not None:
                     on_sample(k, q)
@@ -477,6 +527,8 @@ class RealExecutor:
             self.arm.freeze()
             print("\nInterrupted: arm frozen")
             raise
+        finally:
+            self.sent=np.array(sent).reshape(-1, 5)
         return np.array(meas).reshape(-1, 5), set()
     
     def close(self):
@@ -490,8 +542,8 @@ if __name__=="__main__":
     np.set_printoptions(precision=1, suppress=True)
     ex=SimExecutor(REST, realtime=False)
     for title, plan in (
-        ("start->home", session_plan(REST, HOME, TO_HOME)),
-        ("home->start", session_plan(HOME, REST, TO_START)),
+        ("start -> home", session_plan(REST, HOME, TO_HOME)),
+        ("home -> start", session_plan(HOME, REST, TO_START)),
     ):
         print(f"\n{title}: {plan.duration:.1f} s")
         checks, notes=check_plan(plan, ex.q_start)

@@ -4,6 +4,7 @@ Controller of the control GUI, which receives the events of the views, turns for
 """
 from tkinter import messagebox
 import numpy as np
+from src import trajectory
 from src.trajectory import SHAPES
 from .model import jobs
 from .model.session import Session
@@ -12,7 +13,7 @@ from .views.main_window import MainWindow
 from .model.forms import Defaults, plane_defaults_mm, format_point_mm, FormError, GotoForm
 from .model.coords import tcp_pose, rel
 
-KINDS=list(SHAPES)+["text", "waypoints"]
+KINDS=list(SHAPES)+(["text"] if hasattr(trajectory, "text_path") else [])+["waypoints"]
 REFRESH_MS=100
 
 class Controller:
@@ -23,6 +24,11 @@ class Controller:
         self.worker=Worker()
         self.window=MainWindow(root, self, KINDS, Defaults(), viewer=self.session.sim.viewer is not None)
         self.log=self.window.log
+        self.log.say("Ready. Coordinates in mm rellative to pan foot (x forward, y left, z up). The arm is at rest post: press Home, then plan a motion, check it, Run.", "head")
+        self.window.plots.show_arm(self.session.q())
+        self._refresh_state()
+        root.protocol("WM_DELETE_WINDOW", self.on_close)
+        root.after(REFRESH_MS, self._tick)
     
     def _refresh_state(self):
         """Status panel and buttons"""
@@ -95,7 +101,7 @@ class Controller:
         if self.session.hardware and not messagebox.askokcancel("Real arm", f"Run on the real arm?\n{r.label}\n{r.plan.duration:.1f} s"):
             return
         self.session.sim.realtime=self.window.run.options()["realtime"]
-        self.window.plots.show_plan(r.plan, r.motion)
+        self.window.plots.start_run(r.plan, r.motion)
         where="the real arm" if self.session.hardware else "MuJoCo"
         self.log.say(f"Running {r.label} ({r.plan.duration:.1f} s) on {where} ...", "head")
         self._submit("run", r.label, jobs.execute, self.session.executor, r, self.worker.on_sample, self.worker.stop_requested)
@@ -154,3 +160,71 @@ class Controller:
             return
         back=self.window.run.options()["return_home"]
         self._submit("plan", spec.describe(), jobs.plan_shape, spec, self.session.q(), back, self.session.executor)
+    
+    def _on_planned(self, r):
+        """Show PlanResult and keep it as pending plan"""
+        if r.error:
+            self.log.say(f"PLAN REJECTED: {r.error}", "bad")
+            return
+        mp=r.motion
+        self.log.say(f"planned in {r.seconds:.1f} s: {r.plan.duration:.1f} s total, path {mp.path.duration:.1f} s, {mp.path.traj.length*1000:.0f} mm" if mp is not None else "")
+        for n in r.notes:
+            self.log.say(f" note: {n}")
+        for name, ok, lines in r.checks:
+            self.log.say(f"  [{'PASS' if ok else 'FAIL'}] {name}: {'; '.join(lines)}", "ok" if ok else "bad")
+        self.log.say("All checks passed: press Run." if r.ok else "PLAN REJECTED: nothing will move.", "ok" if r.ok else "bad")
+        self.session.pending=r
+        self.window.plots.show_plan(r.plan, r.motion)
+        if r.ok and r.auto_run:
+            self._refresh_state()
+            self.on_run()
+            
+    def _on_run_done(self, run):
+        """Report an executed motion and save the results of a shape"""
+        self.session.after_run(run)
+        n=len(run.measured) if run.measured is not None else 0
+        self.log.say(f"{'Stopped' if run.stopped else 'Done'}: {run.label} ({n}/{len(run.plan.q)} samples)", "bad" if run.stopped else "ok")
+        if run.contacts:
+            self.log.say(f"  contacts seen: {sorted(run.contacts)}", "bad")
+        pose=run.final_pose()
+        if pose is not None:
+            p, pitch, dist=pose
+            self.log.say(f"  TCP {np.round(rel(p), 1)} mm, pitch {np.degrees(pitch):.1f} deg, distance from the target {dist*1000:.3f} mm" if dist is not None else "")
+        try:
+            row, paths=jobs.save_results(run)
+        except Exception as e:
+            self.log.say(f" could not save the results: {e}", "bad")
+            return
+        if row is not None:
+            self.log.say(f"  tracking RMS {row['track_rms_mm']:.2f} mm (max {row['track_max_mm']:.2f}), path RMS {row['path_rms_mm']:.2f} mm (max {row['path_max_mm']:.2f}), reached {row['reached']}")
+            self.log.say("  saved "+", ".join(str(p.name) for p in paths))
+    
+    def _tick(self):
+        """Periodic: finished jobs and live samples"""
+        for name, result, error in self.worker.poll_results():
+            self.root.config(cursor="")
+            if error is not None:
+                self.log.say(f"[error] {name}: {error}", "bad")
+            elif name=="plan":
+                self._on_planned(result)
+            elif name=="run":
+                self._on_run_done(result)
+            self._refresh_state()
+        samples=self.worker.poll_samples()
+        if samples:
+            self.window.plots.add_samples(samples)
+            self.window.status.show(self.session.snapshot())
+        self.root.after(REFRESH_MS, self._tick)
+        
+    def on_close(self):
+        """Stop, close the viewer and the arm, quit"""
+        if self.worker.busy and not messagebox.askokcancel("Quit", "A motion is running: stop it and quit?"):
+            return
+        self.worker.request_stop()
+        if self.session.real is not None:
+            messagebox.showinfo("Real arm", "HOLD THE ARM, then press OK to release the torque.")
+        try:
+            self.session.close()
+        except Exception as e:
+            print(f"[close] {e}")
+        self.root.destroy()

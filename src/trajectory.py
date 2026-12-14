@@ -16,6 +16,7 @@ from src.inverse_kinematics import inverse_kinematics, pitch_of
 from src.utils.constants import (
     HOME_POSE_DEG,
     LOOP_HZ,
+    PEN_LIFT,
     REACH_TOL,
     SHAPE_CENTRE,
     SHAPE_CENTRE_VERTICAL,
@@ -35,6 +36,7 @@ from src.utils.constants import (
     TRAJ_V_MAX,
     Z_SAFE,
 )
+from src.utils.font import ADVANCE, GLYPH_H, GLYPH_W, GLYPHS
 from src.utils.limits import inv_kin_limits
 
 SHAPES = (
@@ -95,6 +97,14 @@ class PathPiece:
 
     length: float = 0.0
     label: str = ""
+    pen: bool=True
+    dwell: float=None
+
+    def up(self, label, dwell=0.0):
+        """Mark as a pen-up move"""
+        self.pen=False
+        self.dwell=dwell
+        return self.tag(label)
 
     def tag(self, label):
         self.label = str(label)
@@ -315,6 +325,49 @@ def shape_path(
         return [Curve(lambda u: c + (r0 + (h - r0) * (u / u_max)) * (np.cos(u) * ex + np.sin(u) * ey), 0.0, u_max).tag("spiral")]
     return [Curve(lambda u: c + h * (np.cos(u) * ex + np.sin(u) * ey) + (rise * u / u_max) * en, 0.0, u_max).tag("helix")]
 
+def text_path(text, centre=None, size=0.04, z=None, plane="horizontal", pen_lift=0.0):
+    """Pieces writing a text with the single-stroke font from utils/font.py"""
+    text=str(text).upper().strip()
+    if not text:
+        raise ValueError("Text is empty")
+    bad=sorted(set(text)-set(GLYPHS))
+    if bad:
+        raise ValueError(f"Characters not in the font: {''.join(bad)!r} (use A-Z 0-9 space)")
+    size=float(size)
+    if size<=0.0:
+        raise ValueError("Text size must be >0")
+    lift=float(pen_lift) if pen_lift and pen_lift>0.0 else PEN_LIFT
+    c, ex, ey, en=plane_frame(plane, centre, z)
+    unit=size/GLYPH_H
+    width=(len(text)-1)*ADVANCE+GLYPH_W
+    x0=-0.5*width
+    y0=-0.5*GLYPH_H
+    
+    def at(x, y):
+        return c+((x0+x)*unit)*ex+((y0+y)*unit)*ey
+    
+    strokes=[]
+    for i, ch in enumerate(text):
+        for st in GLYPHS[ch]:
+            strokes.append((ch, [at(i*ADVANCE+x, y) for x, y in st]))
+    if not strokes:
+        return ValueError("Text has no strokes")
+    pieces=[]
+    up=lift*en
+    for n, (ch, pts) in enumerate(strokes):
+        if n==0:
+            pieces.append(Line(pts[0]+up, pts[0]).up("pen_down"))
+        else:
+            prev=strokes[n-1][1][-1]
+            pieces.append(Line(prev, prev+up).up("pen_up"))
+            if np.linalg.norm(pts[0]-prev)>1e-9:
+                pieces.append(Line(prev+up, pts[0]+up).up("travel"))
+            pieces.append(Line(pts[0]+up, pts[0]).up("pen_down"))
+        for k in range(len(pts)-1):
+            pieces.append(Line(pts[k], pts[k+1]).tag(f"{ch}{n+1}_{k+1}"))
+    last=strokes[-1][1][-1]
+    pieces.append(Line(last, last+up).up("pen_up"))
+    return pieces
 
 # ---------------------------------------------------------------------------
 # Trajectory dataclasses and CartesianTrajectory
@@ -377,6 +430,8 @@ class MotionSpec:
     def pieces(self):
         if self.kind == "waypoints":
             return polyline(self.waypoints)
+        if self.kind=="text":
+            return text_path(self.text, self.centre, self.size, self.z, self.plane, self.pen_lift)
         return shape_path(
             self.kind, self.centre, self.size, self.z, self.plane,
             self.aspect, self.sides, self.turns, self.rise,
@@ -434,8 +489,9 @@ class CartesianTrajectory:
         t0 = 0.0
         for i, p in enumerate(self._pieces):
             T = self.time_scale * _piece_duration(p, self.v_max, self.a_max, self.t_min)
-            self.segments.append(Segment(p, p.label or f"seg_{i + 1}", t0, T, self.dwell))
-            t0 += T + self.dwell
+            dw=self.dwell if getattr(p, "dwell", None) is None else float(p.dwell)
+            self.segments.append(Segment(p, p.label or f"seg_{i + 1}", t0, T, dw, getattr(p, "pen", True)))
+            t0+=T+dw
 
     @property
     def duration(self):

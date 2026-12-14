@@ -212,7 +212,7 @@ class TestJobs:
         if not PLANNER:
             assert r.error==jobs.PLANNER_TODO and not r.ok
             return
-        assert r.ok and r.auto_run and r.label=="start->HOME"
+        assert r.ok and r.auto_run and r.label=="start -> HOME"
         assert not jobs.plan_home(REST, False, ex).ok
         
     @needs_planner

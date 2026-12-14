@@ -33,6 +33,7 @@ from src.robot_control import (
     TO_HOME,
     TO_START,
     RealExecutor,
+    Compensator,
     SimExecutor,
     all_passed,
     append_summary,
@@ -44,6 +45,7 @@ from src.robot_control import (
     save_run,
     session_plan,
 )
+from src import trajectory
 from src.trajectory import PLANES, SHAPES, MotionSpec, plan_motion
 from src.utils.constants import (
     HOME_POSE_DEG,
@@ -57,7 +59,8 @@ from src.utils.constants import (
 from src.utils.limits import inv_kin_limits
 from src.utils.sim_checks import contacts
 
-MENU=list(SHAPES)+["text", "waypoints", "goto"]
+TEXT=hasattr(trajectory, "text_path")         
+MENU=list(SHAPES)+(["text"] if TEXT else [])+["waypoints", "goto"]
 PLANNER_TODO="src/trajectory.py is not implemented yet"
 
 def parse_q(items):
@@ -140,7 +143,7 @@ def ask(msg, default):
     raw=input(f"{msg} [{default}]: ").strip()
     return raw if raw else str(default)
 
-def menu_choices(args, last):
+def menu_choice(args, last):
     """Next motion at HOME"""
     print("\nAt HOME. Motions:")
     for k in range(0, len(MENU), 6):
@@ -179,7 +182,7 @@ def menu_choices(args, last):
         print(f"[input] {e}")
         return {}
             
-def report(mp, meas, seen, hw, tol):
+def report(mp, meas, seen, hw, tol, sent=None):
     """Print and save the results of an executed motion."""
     row, ev=metrics(mp, meas, seen, tol)
     _, _, _, rows=ev
@@ -195,8 +198,7 @@ def report(mp, meas, seen, hw, tol):
     if seen:
         print(f"    contacts seen: {sorted(seen)}")
     name=f"{mp.spec.name}_{'hw' if hw else 'sim'}"
-    print(f"Saved {save_run(name, mp, meas, ev)}, {plot_run(name, mp, meas, ev, 'real arm' if hw else 'MuJoCo')} "
-          f"and a row in {append_summary({**row, 'where': 'hw' if hw else 'sim'})}")
+    print(f"Saved {save_run(name, mp, meas, ev, sent)}, {plot_run(name, mp, meas, ev, 'real arm' if hw else 'MuJoCo')} and a row in {append_summary({**row, 'where': 'hw' if hw else 'sim'})}")
     
 def run_motion(choice, ex, q_home, lim, args, hw):
     """Plan, check and execute one menu choice from HOME"""
@@ -233,7 +235,7 @@ def run_motion(choice, ex, q_home, lim, args, hw):
     if not checked("Plan HOME -> shape -> HOME", mp.plan, ex, lim) or args.dry_run or not confirm(hw, "Run it?"):
         return
     meas, seen=ex.run(mp.plan)
-    report(mp, meas, seen, hw, args.tol/1000.0)
+    report(mp, meas, seen, hw, args.tol/1000.0, getattr(ex, "sent", None))
 
 def args_parse(argv=None):
     """Command-line arguments."""
@@ -256,6 +258,7 @@ def args_parse(argv=None):
     p.add_argument("--start", nargs="+", default=["rest"], help="simulation only: start configuration ('rest', a POSES name or 5 angles in deg)")
     p.add_argument("--home", nargs="+", default=[",".join(str(v) for v in HOME_POSE_DEG)], help="home of the session (POSES name or 5 angles in deg)")
     p.add_argument("--dry-run", action="store_true", help="plan and check only, nothing moves")
+    p.add_argument("--no-correction", action="store_true", help="real arm: send the planned joints as they are (no servo lag / sag compensation), to compare")
     p.add_argument("--no-viewer", action="store_true", help="simulation without the MuJoCo viewer (faster than real time)")
     return p.parse_args(fix_negative_values(sys.argv[1:] if argv is None else argv))
 
@@ -281,7 +284,8 @@ def main(argv=None):
     ex=None
     try:
         if hw:
-            ex=RealExecutor(args.port, args.robot)
+            ex=RealExecutor(args.port, args.robot, compensator=Compensator(tau=0.0, ki=0.0, kick=0.0, limits=lim) if args.no_correlation else None)
+            print("Servo correction: "+("OFF (planned joints sent as they are)" if args.no_correction else f"ON (feed-forward {ex.comp.tau:.2f} s, integral {ex.comp.ki:.1f} 1/s, max {np.degrees(ex.comp.b_max):.0f} deg) deadband kick x{ex.comp.kick:.1f}"))
         else:
             ex=SimExecutor(parse_q(args.start), viewer=not(args.no_viewer or args.dry_run), realtime=not args.no_viewer)
         print(f"Start configuration [deg]: {np.round(np.degrees(ex.q_start), 1)} HOME [deg]: {np.round(np.degrees(q_home), 1)}")

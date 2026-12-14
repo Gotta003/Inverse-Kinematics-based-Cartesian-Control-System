@@ -12,6 +12,13 @@ import numpy as np
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 
+def join_polylines(chunks, dim=3):
+    """Several polylines -> one array with NaN rows between them"""
+    chunks=[np.asarray(c, dtype=float).reshape(-1, dim) for c in chunks if len(c)]
+    if not chunks:
+        return np.empty((0, dim))
+    return np.vstack([np.vstack([c, np.full((1, dim), np.nan)]) for c in chunks])
+
 class PlotCanvas:
     """Figure inside Tk widget"""
     def __init__(self, master, size=(8.6, 6.2), grid=(2,2), **gridspec):
@@ -55,6 +62,14 @@ class ArmPlot3D:
         
     def set_arm(self, points):
         self._set(self.arm, points)
+        
+    def set_path(self, drawn, travel=()):
+        """Path: lists of polylines"""
+        self._set(self.path, join_polylines(drawn))
+        self._set(self.travel, join_polylines(travel))
+        
+    def set_trace(self, points):
+        self._set(self.trace, points)
     
 class PlanePlot:
     """2D view: path, travel, live trace and current point"""
@@ -68,6 +83,31 @@ class PlanePlot:
         ax.set_aspect("equal", adjustable="box")
         ax.tick_params(labelsize=7)
         
+    def set_path(self, drawn, travel=(), xlabel="", ylabel="", mirror_x=True, pad_min=10.0):
+        """Path from lists of (N, 2) polylines; limits fitted around it"""
+        D=join_polylines(drawn, 2)
+        U=join_polylines(travel, 2)
+        self.path.set_data(D[:,0], D[:,1])
+        self.travel.set_data(U[:,0], U[:,1])
+        self.ax.set_xlabel(xlabel, fontsize=8)
+        self.ax.set_ylabel(ylabel, fontsize=8)
+        pts=np.vstack([x for x in (D, U) if len(x)]) if len(D) or len(U) else np.zeros((1,2))
+        pts=pts[~np.isnan(pts).any(axis=1)]
+        lo=pts.min(axis=0)
+        hi=pts.max(axis=0)
+        pad=max(pad_min, 0.15*float((hi-lo).max()))
+        self.ax.set_xlim((hi[0]+pad, lo[0]-pad) if mirror_x else (lo[0]-pad, hi[0]+pad))
+        self.ax.set_ylim(lo[1]-pad, hi[1]+pad)
+        
+    def set_trace(self, xy, current=None):
+        """Live trace (N, 2) (NaN)"""
+        xy=np.asarray(xy, dtype=float).reshape(-1, 2)
+        self.trace.set_data(xy[:,0], xy[:,1])
+        if current is not None:
+            self.point.set_data([current[0]], [current[1]])
+        else:
+            self.point.set_data([], [])
+        
 class SeriesPlot:
     """One time series"""
     def __init__(self, ax, title="", xlabel="t [s]", floor=0.5):
@@ -77,3 +117,18 @@ class SeriesPlot:
         ax.set_xlabel(xlabel, fontsize=8)
         ax.tick_params(labelsize=7)
         self.line,=ax.plot([], [], color="C0")
+        
+    def reset(self, x_max, title=None):
+        """Empty series"""
+        self.line.set_data([], [])
+        self.ax.set_xlim(0, max(x_max, 1.0))
+        self.ax.set_ylim(0, self.floor*2)
+        if title:
+            self.ax.set_title(title, fontsize=9)
+            
+    def set_data(self, x, y):
+        """Data of the series"""
+        y=np.asarray(y, dtype=float)
+        self.line.set_data(x, y)
+        if np.isfinite(y).any():
+            self.ax.set_ylim(0, max(self.floor, float(np.nanmax(y))*1.3))

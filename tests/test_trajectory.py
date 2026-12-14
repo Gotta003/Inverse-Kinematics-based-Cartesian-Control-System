@@ -27,9 +27,9 @@ import numpy as np
 import pytest
 
 from src.forward_kinematics import SO_101_fk
-from src.robot_control import HOME, REST, check_path, check_plan, TO_HOME, TO_START, all_passed, SimExecutor, RealExecutor, reached
-from src.trajectory import TRANSITION, JointPlan, MotionSpec, transition_plan
-from src.utils.constants import LOOP_HZ, Z_SAFE, POSES
+from src.robot_control import HOME, REST, check_path, check_plan, TO_HOME, TO_START, all_passed, SimExecutor, RealExecutor, reached, Compensator
+from src.trajectory import TRANSITION, JointPlan, MotionSpec, transition_plan, plan_motion, text_path
+from src.utils.constants import LOOP_HZ, Z_SAFE, POSES, SHAPE_Z
 from src.utils.limits import inv_kin_limits
 from src.utils.sim_checks import contacts
 
@@ -78,7 +78,7 @@ class TestCheckPath: #sim_checks.check_path
         Q=REST+np.outer(np.linspace(0, 1, 40), HOME-REST)
         new, z=check_path(m, d, Q)
         assert new and min(new.values())==0
-        assert len(z)==len(Q) and z[0]==pytest.approx(SO_101_fk(REST)[2,3]) and z[-1]>0.4
+        assert len(z)==len(Q) and z[0]==pytest.approx(SO_101_fk(REST)[2,3]) and z[-1]==pytest.approx(SO_101_fk(HOME)[2, 3])
         new, _=check_path(m, d, Q, allowed=contacts(m, d, REST))
         assert not new
         
@@ -189,7 +189,7 @@ class TestExecutors: #SimExecutor and RealExecutor
                 self.closed=True
                 
         arm=FakeArm()
-        ex=RealExecutor(None, arm=arm)
+        ex=RealExecutor(None, arm=arm, compensator=Compensator(tau=0.0, ki=0.0, kick=0.0))
         assert np.allclose(ex.q_start, HOME) and ex.gripper==30.0
         plan=smooth_plan(HOME, np.zeros(5), T=0.2, fit=False)
         meas, seen=ex.run(plan)
@@ -199,6 +199,79 @@ class TestExecutors: #SimExecutor and RealExecutor
         assert len(meas)==0 and arm.frozen==1
         ex.close()
         assert arm.closed and arm.frozen==2
+
+class LaggyArm:
+    """Fake servos"""
+    NAMES=["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll"]
+    def __init__(self, q0, tau=0.12, sag_deg=(0.0, 1.5, -1.5, 0.5, 0.0), deadband_deg=0.0):
+        self.q=np.asarray(q0, dtype=float).copy()
+        self.a=1-np.exp(-DT/tau)
+        self.sag=np.radians(sag_deg)
+        self.db=np.radians(deadband_deg)
+        self.frozen=0
+    def read(self):
+        return {**dict(zip(self.NAMES, self.q)), "gripper": 0.0}
+    def write(self, cmd):
+        e=np.array([cmd[j] for j in self.NAMES])-self.sag-self.q
+        self.q=self.q+np.sign(e)*np.maximum(np.abs(e)-self.db, 0.0)*self.a
+    def freeze(self):
+        self.frozen+=1
+    def close(self):
+        pass
+    
+def run_on_laggy(plan, comp, settle=True, **arm):
+    """Tracking error of a plan executed on LaggyArm with a compensator"""
+    import src.robot_control as rc
+    real_sleep=rc.time.sleep
+    rc.time.sleep=lambda s: None
+    try:
+        ex=RealExecutor(None, arm=LaggyArm(plan.q[0], **arm), compensator=comp)
+        if settle:
+            ex.run(smooth_plan(plan.q[0], plan.q[0], T=2.0, fit=False))
+        meas, _=ex.run(plan)
+    finally:
+        rc.time.sleep=real_sleep
+    return np.abs(meas-plan.q), ex
+
+class TestCompensator:
+    def test_correction_removes_lag_and_sag(self):
+        plan=smooth_plan(HOME, np.asarray(POSES["zero"], dtype=float), T=4.0)
+        err_off, _=run_on_laggy(plan, Compensator(tau=0.0, ki=0.0, kick=0.0))
+        err_on, ex=run_on_laggy(plan, Compensator(tau=0.12, kick=0.0))
+        assert err_off[-1].max()>np.radians(1.0)
+        assert err_on[-1].max()<np.radians(0.1)
+        assert err_on.max()<0.5*err_off.max()
+        assert ex.sent.shape==plan.q.shape
+        
+    def test_start_pose_moves_are_not_corrected(self):
+        plan=smooth_plan(REST, HOME, seg=TO_HOME)
+        comp=Compensator(tau=0.12)
+        comp.b[:]=0.05
+        qd, active=comp.prepare(plan)
+        assert not active.any()
+        assert np.allclose(comp.command(plan.q[10], qd[10], False), plan.q[10])
+        comp.update(plan.q[10], plan.q[10]+0.1, False)
+        assert np.allclose(comp.b, 0.0)
+        
+    def test_correction_is_bounded_and_inside_the_limits(self):
+        comp=Compensator(tau=0.0, ki=1000.0)
+        for _ in range(100):
+            comp.update(np.zeros(5), np.full(5, -1.0), True)
+        assert np.allclose(np.abs(comp.b), comp.b_max)
+        q_edge=LIM[:, 1].copy()
+        cmd=comp.command(q_edge, np.zeros(5), True)
+        assert np.all(cmd<=LIM[:,1]+1e-12)
+        
+    
+    def test_deadband_kick_removes_the_stick_slip(self):
+        plan=smooth_plan(HOME, np.asarray(POSES["zero"], dtype=float), T=4.0)
+        db=(0.0, 0.8, 0.8, 0.8, 0.0)
+        arm={"tau": 0.035, "sag_deg": 0.0, "deadband_deg": db}
+        comp=lambda kick: Compensator(tau=0.035, ki=0.0, kick=kick, deadband=np.radians(db)) 
+        err_no, _=run_on_laggy(plan, comp(0.0), **arm)
+        err_kick, _=run_on_laggy(plan, comp(1.0), **arm)
+        assert np.abs(err_no[:, 1:4]).max()>np.radians(0.7)                
+        assert np.abs(err_kick[:, 1:4]).max()<np.radians(0.2)
         
 class TestMeasures: #Measures
     def test_reached(self):
@@ -252,7 +325,7 @@ class TestWithPlanner:
     def test_move_to(self):
         from src.robot_control import move_to
         ex=SimExecutor(HOME, realtime=False)
-        res=move_to(ex, [0.25, 0.05, 0.12], np.radians(45)) # from straight up
+        res=move_to(ex, [0.25, 0.05, 0.12], np.radians(45)) # from HOME
         assert res["executed"] and res["reached"] and res["error"]<0.002
         res=move_to(ex, [0.28, -0.03, 0.15], np.radians(30)) # straight Cartesian line
         assert res["executed"] and res["reached"] and "Cartesian" in res["plan"].notes[0]
@@ -286,5 +359,32 @@ def test_demo_parses_negative_angles():
     spec.loader.exec_module(demo)
     for argv in (["--start", "-0.3,-102.5,95.9,75,-5.2"], ["--start=-0.3,-102.5,95.9,75,-5.2"], ["--start", "rest"]):
         assert np.allclose(demo.parse_q(demo.args_parse(argv).start), REST)
+
+class TestText:
+    def test_text_pieces_lift_between_strokes(self):
+        pieces=text_path("IT", size=0.03, pen_lift=0.01)
+        drawn=[p for p in pieces if p.pen]
+        moves=[p for p in pieces if not p.pen]
+        assert len(drawn)==5
+        assert {p.label for p in moves}=={"pen_down", "pen_up", "travel"}
+        assert all(p.start[2]==pytest.approx(SHAPE_Z) and p.end[2]==pytest.approx(SHAPE_Z) for p in drawn)
+        assert pieces[0].start[2]==pytest.approx(SHAPE_Z+0.01)
+        assert pieces[-1].end[2]==pytest.approx(SHAPE_Z+0.01)
+        heights=[p.end[2] for p in drawn]+[p.start[2] for p in drawn]
+        assert max(heights)-min(heights)<1e-12
+
+    def test_text_rejects_unknown_characters(self):
+        with pytest.raises(ValueError, match="not in the font"):
+            text_path("IRM!")
+        mp=plan_motion(MotionSpec(kind="text", text="a?"), HOME, HOME)
+        assert not mp.ok and "not in the font" in mp.problems[0]
+
+    def test_text_is_planned_and_passes_the_checks(self):
+        mp=plan_motion(MotionSpec(kind="text", text="IRM", plane="vertical", size=0.03), HOME, HOME)
+        assert mp.ok
+        checks, _=check_plan(mp.plan, HOME)
+        assert all_passed(checks)
+        assert mp.spec.name=="text_IRM_vertical"
+
 
 #Trajectory generation (TODO: src/trajectory.py)

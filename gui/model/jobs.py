@@ -6,7 +6,7 @@ import time
 from dataclasses import dataclass, field
 import numpy as np
 from src.inverse_kinematics import inverse_kinematics
-from src.robot_control import (TO_HOME, TO_START, all_passed, append_summary, check_path, metrics, plot_run, save_run, session_plan)
+from src.robot_control import (TO_HOME, TO_START, all_passed, append_summary, check_plan, metrics, plot_run, save_run, session_plan)
 from src.trajectory import TRANSITION, go_to_plan, plan_motion, transition_plan
 from src.utils.constants import HOME_POSE_DEG
 
@@ -43,6 +43,7 @@ class RunResult:
     hardware: bool=False
     error: str=None
     target: np.ndarray=None #commanded TCP
+    sent: np.ndarray=None
     
     @property
     def stopped(self):
@@ -77,7 +78,8 @@ def execute(executor, result, on_sample=None, stop=None):
         meas,
         set(seen),
         hardware=type(executor).__name__=="RealExecutor",
-        target=result.target
+        target=result.target,
+        sent=getattr(executor, "sent", None)
     )
     
 def _checked(label, make, executor, auto_run=False, target=None):
@@ -87,11 +89,15 @@ def _checked(label, make, executor, auto_run=False, target=None):
         plan, motion=make()
     except NotImplementedError:
         return PlanResult(label, error=PLANNER_TODO)
+    if plan is None:
+        return PlanResult(label, motion=motion, error="; ".join(getattr(motion, "problems", [])) or "no plan", seconds=time.perf_counter()-t0)
+    checks, notes=check_plan(plan, executor.q_start, executor.gripper)
+    return PlanResult(label, plan, motion, checks, list(getattr(plan, "notes", []))+list(notes), time.perf_counter()-t0, auto_run=auto_run, target=target)
     
 def plan_home(q0, from_rest, executor):
     """Joint-space move to HOME"""
     phase=TO_HOME if from_rest else TRANSITION
-    return _checked("start->HOME" if from_rest else "HOME", lambda: (session_plan(q0, HOME, phase), None), executor, True) 
+    return _checked("start -> HOME" if from_rest else "HOME", lambda: (session_plan(q0, HOME, phase), None), executor, True) 
 
 def plan_rest(q0, executor):
     """HOME -> start (rest) pose"""
@@ -129,7 +135,7 @@ def save_results(run):
     where="hw" if run.hardware else "sim"
     name=f"{run.motion.spec.name}_{where}"
     paths=[
-        save_run(name, run.motion, run.measured, ev),
+        save_run(name, run.motion, run.measured, ev, run.sent),
         plot_run(name, run.motion, run.measured, ev, "real arm" if run.hardware else "MuJoCo"),
         append_summary({**row, 'where': where})
     ]

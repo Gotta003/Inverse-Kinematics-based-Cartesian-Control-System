@@ -4,7 +4,7 @@ Performs the joint trajectory in MuJoCo first, then on real arm and compare, the
 
 Flow:
 1) Read real arm's current pose
-2) Simulate start->waypoints->start in MuJoCo
+2) Simulate waypoints->start in MuJoCo
 3) If simulation clean, type go to run the same on arm
 4) Compare the two partnership
 
