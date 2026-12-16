@@ -17,7 +17,7 @@ import numpy as np
 
 from src.forward_kinematics import SO_101_fk
 from src.inverse_kinematics import inverse_kinematics, pitch_of
-from src.utils.constants import LOOP_HZ, HOME_POSE_DEG, REST_POSE_DEG, TRAJ_IK_ERR_MAX, TRAJ_JOINT_V_MAX, Z_SAFE, JOINT_NAMES, REACH_TOL, TRAJ_FF_TAU, TRAJ_I_MAX_DEG, TRAJ_KI, TRAJ_DEADBAND_DEG, TRAJ_DB_KICK, TRAJ_DB_MIN_DEG
+from src.utils.constants import LOOP_HZ, HOME_POSE_DEG, REST_POSE_DEG, TRAJ_IK_ERR_MAX, TRAJ_JOINT_V_MAX, Z_SAFE, JOINT_NAMES, REACH_TOL, TRAJ_FF_TAU, TRAJ_I_MAX_DEG, TRAJ_KI, TRAJ_ERR_TAU, TRAJ_DEADBAND_DEG, TRAJ_DB_KICK, TRAJ_DB_MIN_DEG
 from src.utils.limits import inv_kin_limits
 from src.utils.sim_checks import contacts, check_path
 from src.trajectory import TRANSITION, transition_plan, go_to_plan
@@ -447,12 +447,14 @@ class SimExecutor:
 
 class Compensator:
     """Correction of the joint commands from the joints read back: q_cmd=q_plan+tau*qdot_plan+b,    b <- clip(b+ki*dt*(q_plan-q_meas), +-b_max)"""
-    def __init__(self, tau=TRAJ_FF_TAU, ki=TRAJ_KI, b_max=np.radians(TRAJ_I_MAX_DEG), limits=None, deadband=np.radians(TRAJ_DEADBAND_DEG), kick=TRAJ_DB_KICK, db_min=np.radians(TRAJ_DB_MIN_DEG)):
+    def __init__(self, tau=TRAJ_FF_TAU, ki=TRAJ_KI, b_max=np.radians(TRAJ_I_MAX_DEG), limits=None, deadband=np.radians(TRAJ_DEADBAND_DEG), kick=TRAJ_DB_KICK, db_min=np.radians(TRAJ_DB_MIN_DEG), e_tau=TRAJ_ERR_TAU):
         self.tau=float(tau)
         self.ki=float(ki)
         self.b_max=float(b_max)
+        self.e_tau=float(e_tau)
         self.lim=inv_kin_limits() if limits is None else np.asarray(limits, dtype=float)
         self.b=np.zeros(5)
+        self._e=np.zeros(5)
         self.deadband=np.broadcast_to(np.asarray(deadband, dtype=float), (5,)).copy()
         self.q_meas=None
         self.kick=float(kick)
@@ -465,6 +467,7 @@ class Compensator:
     
     def prepare(self, plan):
         """Planned joint speeds and which samples are corrected"""
+        self._e[:]=0.0
         qd=np.gradient(plan.q, DT, axis=0) if len(plan.q)>1 else np.zeros_like(plan.q)
         return qd, ~np.isin(plan.seg, START_PHASES)
     
@@ -479,12 +482,16 @@ class Compensator:
         return np.clip(cmd, self.lim[:,0], self.lim[:,1])
     
     def update(self, q_plan, q_meas, active):
-        """integrate the error read back"""
+        """integrate the error read back (low-pass filtered to reject stick-slip resonance)"""
         self.q_meas=np.asarray(q_meas, dtype=float).copy()
         if not active:
             self.b[:]=0.0
+            self._e[:]=0.0
             return
-        self.b=np.clip(self.b+self.ki*DT*(np.asarray(q_plan)-np.asarray(q_meas)), -self.b_max, self.b_max)
+        e=np.asarray(q_plan, dtype=float)-self.q_meas
+        a=DT/(self.e_tau+DT) if self.e_tau>0.0 else 1.0
+        self._e=self._e+a*(e-self._e)
+        self.b=np.clip(self.b+self.ki*DT*self._e, -self.b_max, self.b_max)
 
 class RealExecutor:
     """Same interface on SO-101 (src/arm.py)"""

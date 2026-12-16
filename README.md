@@ -11,12 +11,20 @@ chmod +x setup.sh run.sh
 The setup is under test. If this run didn't work out as expected, you can install the missing packages present in `requirements.txt` manually.
 
 **Every time**: activate the environment and start the launcher from the repo root:
+
+**To open the CLI:**
 ```bash
 conda activate lerobot
 ./run.sh
 ```
 
 `run.sh` opens a terminal menu implemented in `run.py`. Type the number of an option and press enter following the instructions on console, some require extra inputs. To maintain the default setups many times is sufficient to press Enter.
+
+**To open the GUI:**
+```bash
+conda activate lerobot
+python gui/app.py
+```
 
 | # | Option | What it does | Output |
 |---|--------|--------------|--------|

@@ -8,7 +8,7 @@ from src.utils.constants import SHAPE_SIZE, TRAJ_V_MAX, TRAJ_DWELL, SHAPE_CENTRE
 from .coords import rel, base
 from src.trajectory import MotionSpec
 
-V_MAX_RANGE_MM_S=(1.0, 150.0)
+V_MAX_RANGE_MM_S=(1.0, 200.0)
 TEXT_SIZE_MM=40.0
 
 class FormError(ValueError):

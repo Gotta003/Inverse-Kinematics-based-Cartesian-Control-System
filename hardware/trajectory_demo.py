@@ -284,7 +284,7 @@ def main(argv=None):
     ex=None
     try:
         if hw:
-            ex=RealExecutor(args.port, args.robot, compensator=Compensator(tau=0.0, ki=0.0, kick=0.0, limits=lim) if args.no_correlation else None)
+            ex=RealExecutor(args.port, args.robot, compensator=Compensator(tau=0.0, ki=0.0, kick=0.0, limits=lim) if args.no_correction else None)
             print("Servo correction: "+("OFF (planned joints sent as they are)" if args.no_correction else f"ON (feed-forward {ex.comp.tau:.2f} s, integral {ex.comp.ki:.1f} 1/s, max {np.degrees(ex.comp.b_max):.0f} deg) deadband kick x{ex.comp.kick:.1f}"))
         else:
             ex=SimExecutor(parse_q(args.start), viewer=not(args.no_viewer or args.dry_run), realtime=not args.no_viewer)

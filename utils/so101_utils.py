@@ -99,11 +99,19 @@ def setup_motors(calibration, PORT_ID):
     )
     bus.connect(True)
 
+    p_gains = {
+        "shoulder_pan": 16,
+        "shoulder_lift": 28,
+        "elbow_flex": 30,
+        "wrist_flex": 24,
+        "wrist_roll": 16,
+        "gripper": 16,
+    }
     with bus.torque_disabled():
         bus.configure_motors()
         for motor in bus.motors:
             bus.write("Operating_Mode", motor, OperatingMode.POSITION.value)
-            bus.write("P_Coefficient", motor, 32)  # Default 32
+            bus.write("P_Coefficient", motor, p_gains.get(motor, 24))
             bus.write("I_Coefficient", motor, 0)  # Default 0
             bus.write("D_Coefficient", motor, 32)  # Default 32
     return bus if has_radians else RadianBus(bus)
