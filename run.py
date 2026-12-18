@@ -1,16 +1,30 @@
 """
-Menu
-1) FK tests (pytest)
-2) FK validation vs MuJoCo  simulation/fk_validation.py
-3) FK check on real arm     hardware/fk_hardware.py
-4) IK check on real arm     hardware/ik_hardware.py
-5) Simulation vs real arm   hardware/sim_vs_real.py
-6) Check robot connection   bus type + joint readings in radians
-7) Detect the port again
-8) Change robot (calibration file)
-9) Extract PoE and calibration data
-10) Render DH frames figure tools/render_dh_figure.py
-q) Quit
+run.py - SO-101 project launcher (started by ./run.sh)
+
+Phase 1 - Forward kinematics
+   1) FK tests (pytest)                      tests/test_fk.py
+   2) FK validation vs MuJoCo                simulation/fk_validation.py
+   3) FK check on the real arm               hardware/fk_hardware.py
+   4) Simulation vs real arm                 hardware/sim_vs_real.py
+Phase 2 - Jacobian and inverse kinematics
+   5) Jacobian + IK tests (pytest)           tests/test_jacobian.py, tests/test_ik.py
+   6) IK on the specified targets (MuJoCo)   simulation/ik_targets.py
+   7) IK validation + figures (MuJoCo)       simulation/ik_validation.py
+   8) IK check on the real arm               hardware/ik_hardware.py
+Phase 3 - Trajectories and robot control
+   9) Trajectory + control tests (pytest)    tests/test_trajectory.py, tests/test_gui.py
+  10) Trajectory simulation (MuJoCo)         simulation/trajectory_sim.py
+  11) Final demo in MuJoCo                   hardware/trajectory_demo.py
+  12) Final demo on the real arm             hardware/trajectory_demo.py --port ...
+  13) Control GUI                            gui/app.py
+Tests and tools
+  14) All tests (pytest)
+  15) Check robot connection                 bus type + joint readings in radians
+  16) Detect the port again
+  17) Change robot (calibration file)
+  18) Extract PoE                            tools/extract_poe_params.py
+  19) Render DH frames figure                tools/render_dh_figure.py
+   q) Quit
 """
 import glob
 import json
@@ -18,6 +32,7 @@ import os
 import platform
 import subprocess
 import sys
+import shutil
 import time
 from pathlib import Path
 
@@ -68,8 +83,14 @@ def menu(title, options):
         return int(raw)-1
     return None
 
+VIEWER_SCRIPTS={"hardware/sim_vs_real.py", "hardware/trajectory_demo.py"}   # open the viewer unless --no-viewer
+
 def run(cmd):
-    """Run a commad in the repo folder"""
+    """Run a command in the repo folder (on macOS, scripts that open the MuJoCo viewer are started with mjpython)"""
+    if cmd and cmd[0]==PYTHON and platform.system()=="Darwin":
+        viewer=any(a in ("--view", "--viewer") for a in cmd) or \
+            (len(cmd)>1 and cmd[1] in VIEWER_SCRIPTS and "--no-viewer" not in cmd and "--dry-run" not in cmd)
+        cmd=[viewer_python(viewer)]+list(cmd[1:])
     print(f"\n{CYAN}$ {' '.join(cmd)}{RESET}\n")
     try:
         return subprocess.call(cmd, cwd=REPO_ROOT)
@@ -234,6 +255,107 @@ def check_connection(cfg):
     robot=cfg.get("robot") or choose_robot(cfg)
     run([PYTHON, "-c", CHECK_SNIPPET.format(robot=robot, port=port)])
 
+SECTIONS=[
+    ("Phase 1 - Forward kinematics", [
+        "[Phase 1] FK tests (pytest)",
+        "[Phase 1] FK validation vs MuJoCo",
+        "[Phase 1] FK check on the real arm",
+        "[Phase 1] Simulation vs real arm",
+    ]),
+    ("Phase 2 - Jacobian and inverse kinematics", [
+        "[Phase 2] Jacobian + IK tests (pytest)",
+        "[Phase 2] IK on specified targets (MuJoCo)",
+        "[Phase 2] IK validation, 6000 solves + figures (MuJoCo)",
+        "[Phase 2] IK check on the real arm",
+    ]),
+    ("Phase 3 - Trajectories and robot control", [
+        "[Phase 3] Trajectory + control tests (pytest)",
+        "[Phase 3] Trajectory simulation, shapes + waypoints (MuJoCo)",
+        "[Phase 3] Final demo in MuJoCo",
+        "[Phase 3] Final demo on the real arm",
+        "[Phase 3] Control GUI",
+    ]),
+    ("Tests and tools", [
+        "All tests (pytest)",
+        "Check robot connection",
+        "Detect the port again",
+        "Change robot (calibration file)",
+        "Extract PoE",
+        "Render DH frames figure",
+    ]),
+]
+
+SHAPE_NAMES=["square", "rectangle", "triangle", "circle", "polygon", "star", "ellipse", "figure8", "heart", "spiral", "helix"]
+
+def main_menu():
+    """Print the menu grouped by phase and return the chosen item, 'Quit' or None"""
+    items=[]
+    print(f"\n{BOLD}Choose what to run{RESET}")
+    for title, entries in SECTIONS:
+        print(f"{CYAN}{title}{RESET}")
+        for e in entries:
+            items.append(e)
+            label=e.split("] ", 1)[-1]
+            print(f"  {len(items):2d}  {label}")
+    print("   q  Quit")
+    raw=input("> ").strip().lower()
+    if raw in ("q", "quit", "exit"):
+        return "Quit"
+    if raw.isdigit() and 1<=int(raw)<=len(items):
+        return items[int(raw)-1]
+    return None
+
+def viewer_python(viewer):
+    """Interpreter for scripts that open the MuJoCo viewer: mjpython on macOS (required there), python elsewhere"""
+    if viewer and platform.system()=="Darwin":
+        mj=Path(PYTHON).with_name("mjpython")
+        if mj.exists():
+            return str(mj)
+        found=shutil.which("mjpython")
+        if found:
+            return found
+        warn("mjpython not found: the MuJoCo viewer may not open on macOS")
+    return PYTHON
+
+def motion_args(hw):
+    """Ask what the final demo should run; returns the extra arguments or None to cancel"""
+    kind=menu("Motion", [
+        "interactive session: menu of shapes, text, waypoints and go-to targets",
+        "one shape",
+        "one text",
+        "waypoints P1 -> ... -> PN",
+    ])
+    if kind is None:
+        return None
+    args=[]
+    if kind==1:
+        idx=menu("Shape", SHAPE_NAMES)
+        if idx is None:
+            return None
+        args+=["--shape", SHAPE_NAMES[idx]]
+    elif kind==2:
+        args+=["--text", ask("Text (A-Z 0-9 - space)", "IRM")]
+    elif kind==3:
+        args+=["--waypoints", ask("Waypoints 'x,y,z; x,y,z; ...' [m]", "0.22,0.06,0.10; 0.28,0.0,0.14; 0.22,-0.06,0.10")]
+    if kind in (1, 2):
+        plane=menu("Plane", ["horizontal: table, tool 45 deg down", "vertical: wall in front, tool horizontal"])
+        if plane is None:
+            return None
+        args+=["--plane", ("horizontal", "vertical")[plane]]
+        size=input("Size [m] (side / diameter / letter height, Enter = default): ").strip()
+        if size:
+            args+=["--size", size]
+    if kind!=0:
+        vmax=input("Max TCP speed [m/s] (Enter = default 0.04): ").strip()
+        if vmax:
+            args+=["--vmax", vmax]
+    if hw:
+        if ask_yes("Plan and check only, the arm does not move (dry run)", default=False):
+            args.append("--dry-run")
+        if ask_yes("Disable the servo compensation (to compare)", default=False):
+            args.append("--no-correction")
+    return args
+
 def main():
     os.chdir(REPO_ROOT)
     cfg=load_config()
@@ -241,31 +363,56 @@ def main():
     if cfg.get("port"):
         info(f"Saved port: {cfg['port']} robot: {cfg.get('robot', '-')}")
         
-    items=[
-        "[Phase 2] Jacobian + IK tests (pytest)",
-        "[Phase 2] IK on specified targets (MuJoCo)",
-        "[Phase 2] IK validation, 6000 solves + figures (MuJoCo)",
-        "[Phase 2] IK check on the real arm",
-        "[Phase 1] FK tests (pytest)",
-        "[Phase 1] FK validation vs MuJoCo",
-        "[Phase 1] FK check on the real arm",
-        "[Phase 1] Simulation vs real arm",
-        "All tests (pytest)",
-        "Check robot connection",
-        "Detect the port again",
-        "Change robot (calibration file)",
-        "Extract PoE",
-        "Render DH frames figure",
-        "Quit",
-    ]
     while True:
-        idx=menu("Choose what to run!", items)
-        if idx is None:
-            warn("Type the number of an option.")
+        choice=main_menu()
+        if choice is None:
+            warn("Type the number of an option, or q to quit.")
             continue
-        choice=items[idx]
         if choice=="Quit":
             break
+        elif choice=="[Phase 3] Trajectory + control tests (pytest)":
+            run([PYTHON, "-m", "pytest", "tests/test_trajectory.py", "tests/test_gui.py", "-v"])
+        elif choice=="[Phase 3] Trajectory simulation, shapes + waypoints (MuJoCo)":
+            which=menu("Run", ["all shapes + waypoints, both planes (figures for the report)", "one shape"])
+            if which is None:
+                continue
+            args=["simulation/trajectory_sim.py"]
+            view=False
+            if which==1:
+                idx=menu("Shape", SHAPE_NAMES+["waypoints"])
+                if idx is None:
+                    continue
+                plane=menu("Plane", ["horizontal (table)", "vertical (wall)", "both"])
+                if plane is None:
+                    continue
+                args+=["--shape", (SHAPE_NAMES+["waypoints"])[idx], "--plane", ("horizontal", "vertical", "both")[plane]]
+            view=ask_yes("Show the MuJoCo viewer (real time, slower)", default=True)
+            if view:
+                args.append("--view")
+            run([viewer_python(view)]+args)
+            info("Results in results/data/trajectory_*_sim.csv and results/figures/trajectory_*_sim.png")
+        elif choice=="[Phase 3] Final demo in MuJoCo":
+            extra=motion_args(hw=False)
+            if extra is None:
+                continue
+            view=ask_yes("Show the MuJoCo viewer", default=True)
+            robot=cfg.get("robot")
+            args=["hardware/trajectory_demo.py"]+extra+(["--robot", robot] if robot else [])+([] if view else ["--no-viewer"])
+            run([viewer_python(view)]+args)
+            info("Results in results/data/trajectory_*_sim.csv and results/data/trajectory_runs.csv")
+        elif choice=="[Phase 3] Final demo on the real arm":
+            warn("The arm will move: keep a hand near it. Start from the rest pose; every motion is checked and confirmed first.")
+            extra=motion_args(hw=True)
+            if extra is None:
+                continue
+            run_hardware(cfg, ["hardware/trajectory_demo.py", "--no-viewer"]+extra)
+            info("Results in results/data/trajectory_*_hw.csv and results/data/trajectory_runs.csv")
+        elif choice=="[Phase 3] Control GUI":
+            view=ask_yes("Also open the MuJoCo 3-D viewer", default=False)
+            port=cfg.get("port")
+            if port:
+                info(f"For the real arm: choose 'Real arm' in the GUI, port {port}, robot {cfg.get('robot', '-')}, then Connect")
+            run([viewer_python(view), "gui/app.py"]+(["--viewer"] if view else []))
         elif choice=="[Phase 2] Jacobian + IK tests (pytest)":
             run([PYTHON, "-m", "pytest", "tests/test_jacobian.py", "tests/test_ik.py", "-v"])
         elif choice=="[Phase 2] IK on specified targets (MuJoCo)":
