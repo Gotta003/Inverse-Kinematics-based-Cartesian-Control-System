@@ -256,6 +256,8 @@ python gui/app.py --viewer     # also open the MuJoCo 3-D viewer (macOS: mjpytho
 5. The 3-D view, the drawing plane and the tracking error update live. Shape runs are saved like the demo runs.
 6. Press **Rest** before quitting the real arm. On close the GUI asks you to hold the arm before it releases the torque.
 
+![GUI Interface](gui/gui.png)
+
 ### 4.5 Safety on the real arm
 - Start with `--dry-run`, then a small shape (`--size 0.04`), and keep a hand near the arm.
 - Nothing moves unless every check passes. Plans that leave the joint limits, exceed 1 rad/s, touch the table or come closer than 20 mm to it are rejected.
